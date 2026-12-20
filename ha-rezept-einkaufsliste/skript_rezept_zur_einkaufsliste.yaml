@@ -1,0 +1,167 @@
+# Home Assistant Skript: Rezept -> Einkaufsliste
+#
+# Einfügen: Einstellungen > Automationen & Szenen > Skripte > "+ Skript erstellen"
+#           > "Neues Skript erstellen" > oben rechts ⋮ > "In YAML bearbeiten"
+#           > alles ersetzen durch diesen Inhalt > Speichern.
+#           Als Skript-ID "rezept_zur_einkaufsliste" vergeben.
+#
+# Zwei Wege:
+#  A) Mit KI in HA (Haken "KI verwenden" an): beliebigen Rezepttext ODER ein Foto
+#     eingeben. Braucht eine KI-Integration mit "KI-Aufgabe" (OpenAI, Anthropic
+#     oder Google Gemini) – siehe ANLEITUNG.md.
+#  B) Ohne KI (Haken aus): eine fertige Liste einfügen, z. B. die Antwort von
+#     ChatGPT/Claude. Jede Zeile wird ein Artikel.
+#
+# Artikel, die schon (unerledigt) auf der Liste stehen, werden nicht doppelt angelegt.
+
+alias: Rezept zur Einkaufsliste
+description: Zutaten aus einem Rezept (Text oder Foto) auf die Einkaufsliste setzen
+icon: mdi:chef-hat
+mode: queued
+fields:
+  rezept:
+    name: Rezept oder Zutatenliste
+    description: Rezepttext einfügen – oder eine fertige Liste (eine Zeile = ein Artikel)
+    required: false
+    selector:
+      text:
+        multiline: true
+  foto:
+    name: Foto vom Rezept (nur mit KI)
+    description: Foto aus Kochbuch / Screenshot
+    required: false
+    selector:
+      media:
+        accept:
+          - image/*
+  ki:
+    name: KI verwenden
+    description: An = KI liest das Rezept. Aus = jede Zeile wird direkt ein Artikel.
+    default: true
+    selector:
+      boolean: {}
+  personen:
+    name: Für wie viele Personen?
+    description: Leer lassen = Mengen wie im Rezept (nur mit KI)
+    required: false
+    selector:
+      number:
+        min: 1
+        max: 20
+        mode: box
+  grundzutaten_weglassen:
+    name: Salz, Pfeffer, Öl, Wasser weglassen
+    default: true
+    selector:
+      boolean: {}
+  liste:
+    name: Liste
+    default: todo.shopping_list
+    selector:
+      entity:
+        domain: todo
+
+sequence:
+  - variables:
+      ziel: "{{ liste | default('todo.shopping_list', true) }}"
+      text: "{{ rezept | default('', true) | trim }}"
+      mit_ki: "{{ ki | default(true) | bool }}"
+      hat_foto: "{{ foto is defined and foto is mapping and foto.media_content_id is defined }}"
+
+  - if:
+      - condition: template
+        value_template: "{{ text == '' and not hat_foto }}"
+    then:
+      - stop: Kein Rezept und kein Foto angegeben.
+        error: true
+
+  # ---------- Artikel ermitteln ----------
+  - if:
+      - condition: template
+        value_template: "{{ mit_ki }}"
+    then:
+      - action: ai_task.generate_data
+        data:
+          task_name: Rezept zu Einkaufsliste
+          instructions: >-
+            Du bekommst ein Rezept (als Text und/oder Foto). Erstelle daraus eine
+            Einkaufsliste auf Deutsch.
+            Regeln:
+            - Ein Eintrag pro Zutat, Format "Menge Einheit Zutat", z. B. "500 g Mehl",
+              "3 Eier", "1 Bund Petersilie". Ohne Menge, wenn keine angegeben ist.
+            - Gleiche Zutaten zusammenfassen und Mengen addieren.
+            - Nur Zutaten, keine Küchengeräte, keine Zubereitungsschritte.
+            - Gängige Packungsgrößen sind ok (z. B. "1 Becher Sahne (200 ml)").
+            {% if personen is defined and personen %}
+            - Rechne alle Mengen auf {{ personen | int }} Personen um.
+            {% endif %}
+            {% if grundzutaten_weglassen | default(true) | bool %}
+            - Lass Salz, Pfeffer, Zucker in Prisen, Öl zum Braten und Wasser weg.
+            {% endif %}
+
+            Rezept:
+            {{ text if text else '(siehe Foto)' }}
+          structure:
+            artikel:
+              description: Liste der Einkaufsartikel, ein String pro Artikel
+              required: true
+              selector:
+                text:
+                  multiple: true
+          attachments: >-
+            {% if hat_foto %}
+            [{"media_content_id": "{{ foto.media_content_id }}", "media_content_type": "{{ foto.media_content_type | default('image/jpeg') }}"}]
+            {% else %}[]{% endif %}
+        response_variable: ergebnis
+      - variables:
+          artikel: >-
+            {%- set d = ergebnis.data.artikel if ergebnis.data is mapping else ergebnis.data -%}
+            {%- if d is string -%}
+              {{ d.split('\n') | map('trim') | reject('eq', '') | list }}
+            {%- else -%}
+              {{ d | map('string') | map('trim') | reject('eq', '') | list }}
+            {%- endif -%}
+    else:
+      - variables:
+          artikel: >-
+            {%- set ns = namespace(l=[]) -%}
+            {%- for z in text.split('\n') -%}
+              {%- set t = z | regex_replace('^\\s*([-*•·–]|\\d+[.)]|\\[ ?x?\\])\\s*', '') | trim -%}
+              {%- if t and not t.endswith(':') -%}{%- set ns.l = ns.l + [t] -%}{%- endif -%}
+            {%- endfor -%}
+            {{ ns.l }}
+
+  # ---------- Doppelte vermeiden ----------
+  - action: todo.get_items
+    target:
+      entity_id: "{{ ziel }}"
+    data:
+      status: needs_action
+    response_variable: bestand
+  - variables:
+      vorhanden: >-
+        {{ bestand[ziel]['items'] | map(attribute='summary') | map('lower') | map('trim') | list }}
+
+  # ---------- Auf die Liste setzen ----------
+  - repeat:
+      for_each: "{{ artikel }}"
+      sequence:
+        - if:
+            - condition: template
+              value_template: "{{ (repeat.item | lower | trim) not in vorhanden }}"
+          then:
+            - action: todo.add_item
+              target:
+                entity_id: "{{ ziel }}"
+              data:
+                item: "{{ repeat.item }}"
+
+  - action: persistent_notification.create
+    data:
+      title: Einkaufsliste aktualisiert
+      message: >-
+        {% set ns = namespace(alt=0) %}
+        {% for a in artikel %}{% if (a | lower | trim) in vorhanden %}{% set ns.alt = ns.alt + 1 %}{% endif %}{% endfor %}
+        {{ artikel | count }} Artikel erkannt, davon standen
+        {{ ns.alt }} schon drauf.
+        {{ '\n- ' ~ (artikel | join('\n- ')) }}
